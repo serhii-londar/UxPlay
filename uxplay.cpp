@@ -2920,10 +2920,6 @@ extern "C" void multi_client_set_dacp(void *cls, raop_ntp_t *ntp, const char *da
 
 // Server callbacks
 
-extern "C" void get_custom_profile (void *cls, const char **custom_profile) {
-    *custom_profile = custom_profile_string.c_str();
-}
-
 //to be simplified
 
 extern "C" void video_reset(void *cls, raop_ntp_t *ntp, reset_type_t type) {
@@ -3723,7 +3719,6 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3], 
     raop_cbs.on_video_stop = on_video_stop;
     raop_cbs.on_video_playlist_remove = on_video_playlist_remove;
     raop_cbs.on_video_acquire_playback_info = on_video_acquire_playback_info;
-    raop_cbs.get_custom_profile = get_custom_profile;
 
     if (read_pairing_secret_from_stdin() != 0) {
         return -1;
