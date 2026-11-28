@@ -51,6 +51,9 @@
 #include <unordered_map>
 #include <winsock2.h>
 #include <iphlpapi.h>
+#include <sddl.h>
+#include <io.h>
+#include <fcntl.h>
 #include <pthread.h>   //for pthreads in MSYS2 UCRT
 #else
 #include <csignal>
@@ -154,7 +157,9 @@ static std::string coverart_filename = "";
 static std::string metadata_filename = "";
 static bool do_append_hostname = true;
 static bool use_random_hw_addr = false;
-static unsigned short display[5] = {0}, tcp[3] = {0}, udp[3] = {0};
+static unsigned short display[5] = {0};
+static unsigned short tcp[3] = {0};
+static unsigned short udp[3] = {0};
 static bool debug_log = DEFAULT_DEBUG_LOG;
 static bool suppress_packet_debug_data = false;
 static int log_level = LOGGER_INFO;
@@ -385,6 +390,86 @@ static void dbus_screensaver_inhibiter(bool inhibit) {
 }
 #endif
 
+
+/* helper function for writing user-only accesible files (unix permisions 600) */
+
+FILE* fopen600(const char* filename, const char* mode) {
+    if (!filename || !mode) return NULL;
+
+#if defined(_WIN32)
+    DWORD desiredAccess = 0;
+    DWORD creationDisposition = 0;
+    int openFlags = 0;
+
+    if (mode[0] == 'r') {
+        desiredAccess = GENERIC_READ;
+        creationDisposition = OPEN_EXISTING;
+        openFlags = _O_RDONLY;
+    } else if (mode[0] == 'w') {
+        desiredAccess = GENERIC_WRITE;
+        creationDisposition = CREATE_ALWAYS;
+        openFlags = _O_WRONLY;
+    } else if (mode[0] == 'a') {
+        desiredAccess = FILE_APPEND_DATA;
+        creationDisposition = OPEN_ALWAYS;
+        openFlags = _O_WRONLY | _O_APPEND;
+    } else {
+        return NULL;
+    }
+
+    // "D:P" breaks inheritance from parent folder.
+    // "(A;;GA;;;OW)" grants GENERIC_ALL (GA) to the Owner (OW).
+    // This gives the owner full control (Read, Write, and DELETE) while blocking others.
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            "D:P(A;;GA;;;OW)", 
+            SDDL_REVISION_1, 
+            &sa.lpSecurityDescriptor, 
+            NULL)) {
+        return NULL;
+    }
+
+    HANDLE hFile = CreateFileA(
+        filename, 
+        desiredAccess, 
+        0, // Exclusive lock while file handle is open
+        &sa, 
+        creationDisposition, 
+        FILE_ATTRIBUTE_NORMAL, 
+        NULL
+    );
+
+    LocalFree(sa.lpSecurityDescriptor);
+
+    if (hFile == INVALID_HANDLE_VALUE) return NULL;
+
+    int fd = _open_osfhandle(reinterpret_cast<intptr_t>(hFile), openFlags);
+    if (fd == -1) {
+        CloseHandle(hFile);
+        return NULL;
+    }
+
+    FILE* f = _fdopen(fd, mode);
+    if (!f) _close(fd);
+    return f;
+
+#else
+    int posixFlags = 0;
+    if (mode[0] == 'r')      posixFlags = O_RDONLY;
+    else if (mode[0] == 'w') posixFlags = O_WRONLY | O_CREAT | O_TRUNC;
+    else if (mode[0] == 'a') posixFlags = O_WRONLY | O_CREAT | O_APPEND;
+    else return NULL;
+
+    int fd = open(filename, posixFlags, S_IRUSR | S_IWUSR);
+    if (fd == -1) return NULL;
+
+    FILE* f = fdopen(fd, mode);
+    if (!f) close(fd);
+    return f;
+#endif
+}
+
+
 static bool file_has_write_access (const char * filename) {
     bool exists = false;
     bool write = false;
@@ -523,6 +608,7 @@ static char *create_pin_display(char *pin_str, int margin, int gap) {
         snprintf(pos, 2, "\n");
         pos++;
     }
+    free(pin);
     snprintf(pos, 2, "\n");
     return pin_image;
 }
@@ -1208,35 +1294,63 @@ static bool get_value (const char *str, unsigned int *n) {
     return true;
 }
 
-static bool get_ports (int nports, std::string option, const char * value, unsigned short * const port) {
-    /*valid entries are comma-separated values port_1,port_2,...,port_r, 0 < r <= nports */
-    /*where ports are distinct, and are in the allowed range.                            */
-    /*missed values are consecutive to last given value (at least one value needed).    */
-    char *end;
-    unsigned long l;
-    std::size_t pos;
-    std::string val(value), str;
-    for (int i = 0; i <= nports ; i++)  {
-        if(i == nports) break;
-        pos = val.find_first_of(',');
-        str = val.substr(0,pos);
-        if(str.length() == 0 || str.length() > 5 || str[0] == '-') break;
-        l = strtoul(str.c_str(), &end, 10);
-        if (*end || l < LOWEST_ALLOWED_PORT || l > HIGHEST_PORT) break;
-         *(port + i) = (unsigned short) l;
-        for  (int j = 0; j < i ; j++) {
-            if( *(port + j) == *(port + i)) break;
+
+static bool get_ports(int nports, const std::string &option, const char *value, unsigned short *const port) {
+    /* Valid entries are comma-separated values port_1,port_2,...,port_r, 0 < r <= nports
+     * where all resulting ports are distinct and in [LOWEST_ALLOWED_PORT, HIGHEST_PORT].
+     * Missing trailing values are consecutive to the last given value (at least one value needed). */
+    if (value == nullptr || nports <= 0) {
+        return false;
+    }
+
+    g_assert(HIGHEST_PORT <= 65535);
+    g_assert(LOWEST_ALLOWED_PORT > 0);
+    std::string val(value);
+    int i = 0;
+
+    while (true) {
+        if (i >= nports) {
+            goto invalid;
         }
-        if(pos == std::string::npos) {
-            if (nports + *(port + i) > i + 1 + HIGHEST_PORT) break;
+        std::size_t pos = val.find(',');
+        std::string str = val.substr(0, pos);
+        if (str.empty() || str.length() > 5 || !std::isdigit(static_cast<unsigned char>(str[0]))) {
+            goto invalid;
+        }
+        char *end = nullptr;
+        unsigned long l = std::strtoul(str.c_str(), &end, 10);
+        if (*end != '\0' || l < LOWEST_ALLOWED_PORT || l > HIGHEST_PORT) {
+            goto invalid;
+        }
+        port[i] = (unsigned short)(l);
+        for (int j = 0; j < i; j++) {
+            if (port[j] == port[i]) {
+                goto invalid;
+            }
+        }
+        if (pos == std::string::npos) {
+            int remaining = nports - 1 - i;
+            if (remaining + ((int) port[i]) > HIGHEST_PORT) {
+                goto invalid;
+            }
+
             for (int j = i + 1; j < nports; j++) {
-                *(port + j) = *(port + j - 1) + 1;
+                port[j] = port[j - 1] + 1;
+                for (int k = 0; k < j; k++) {
+                    if (port[k] == port[j]) {
+                        goto invalid;
+                    }
+                }
             }
             return true;
         }
-        val.erase(0, pos+1);
+
+        val.erase(0, pos + 1);
+        i++;
     }
-    LOGE("invalid \"%s %s\", all %d ports must be in range [%d,%d]",
+
+invalid:
+    LOGE("invalid \"%s %s\", all %d distinct ports must be in range [%d,%d]",
          option.c_str(), value, nports, LOWEST_ALLOWED_PORT, HIGHEST_PORT);
     return false;
 }
@@ -1341,7 +1455,6 @@ void set_rpi_profile_string() {
     std::string v4l2slh265dec = "v4l2slh265dec";
     bool hw264 = gstreamer_decoder_check(v4l2h264dec.c_str());
     bool hw265 = gstreamer_decoder_check(v4l2slh265dec.c_str());
-
     /* AVC/H.264 */
     if (hw264) {
         switch (pi_model) {
@@ -1609,6 +1722,7 @@ static void parse_arguments (int argc, char *argv[]) {
                 fprintf(stderr,"invalid Raspberry Pi model code %s:\n%s\n", argv[i], error_text.c_str());
                 exit(1);
             }
+            set_rpi_profile_string();
         } else if (arg == "-custom") {
 #define MAX_PROFILE_STRING_LENGTH "64"
             std::string text =
@@ -2453,8 +2567,6 @@ static int start_dnssd(std::vector<char> hw_addr, std::string name) {
         LOGE("Could not initialize dnssd library!: error %d", dnssd_error);
         return 1;
     }
-    dnssd_set_peer_to_peer(dnssd, (int) peer_to_peer);
-
 #if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
     /* support for p2p (macOS only) */
     dnssd_set_peer_to_peer(dnssd, (int) peer_to_peer);
@@ -2806,10 +2918,6 @@ extern "C" void multi_client_set_dacp(void *cls, raop_ntp_t *ntp, const char *da
 
 // Server callbacks
 
-extern "C" void get_custom_profile (void *cls, const char **custom_profile) {
-    *custom_profile = custom_profile_string.c_str();
-}
-
 //to be simplified
 
 extern "C" void video_reset(void *cls, raop_ntp_t *ntp, reset_type_t type) {
@@ -2879,7 +2987,9 @@ extern "C" void video_reset(void *cls, raop_ntp_t *ntp, reset_type_t type) {
     reset_loop = true;
 }
 
-extern "C" int video_set_codec(void *cls, raop_ntp_t *ntp, video_codec_t codec) {
+extern "C" int video_set_codec_and_size(void *cls, raop_ntp_t *ntp, video_codec_t codec, unsigned short width_source,
+                                        unsigned short height_source, unsigned short x_offset,
+                                        unsigned short y_offset, unsigned short width, unsigned short height) {
     bool video_is_h265 = (codec == VIDEO_CODEC_H265);
     if (multi_client_max > 0 && ntp) {
         if (video_is_h265 && rtp_pipeline_h265.empty()) {
@@ -2931,7 +3041,14 @@ extern "C" int video_set_codec(void *cls, raop_ntp_t *ntp, video_codec_t codec) 
     if (!use_video) {
         return 0;
     }
-    return video_renderer_choose_codec(false, video_is_h265);
+    video_geometry_t geom;
+    geom.width_source = (int) width_source;
+    geom.height_source = (int) height_source;
+    geom.x_offset = (int) x_offset;
+    geom.y_offset = (int) y_offset;
+    geom.width = (int) width;
+    geom.height = (int) height;
+    return video_renderer_choose_codec_and_size(false, video_is_h265, &geom);
 }
 
 extern "C" void display_pin(void *cls, char *pin) {
@@ -2947,13 +3064,16 @@ extern "C" void display_pin(void *cls, char *pin) {
 }
 
 extern "C" const char *passwd(void *cls, int *len){
+    g_assert(len);
     if (pin_pw == 2) {
         *len = password.size();
         return password.c_str();
     } else if  (pin_pw == 3) {
         *len = -1;
+    } else if  (pin_pw == 1) {
+        *len = -2;  /* no password used because pin in used instead*/
     } else {
-        *len = 0;   /* no password used */
+        *len = 0; /* no authentication used */
     }
     return NULL;
 }
@@ -3038,9 +3158,9 @@ extern "C" void conn_reset (void *cls, raop_ntp_t *ntp, int reason) {
     reset_loop = true;
 }
 
-extern "C" void report_client_request(void *cls, char *deviceid, char * model, char *name, bool * admit) {
-    LOGI("connection request from %s (%s) with deviceID = %s\n", name, model, deviceid);
-    if (restrict_clients) {
+extern "C" void report_client_request(void *cls, char *deviceid, char * model, char *name, bool *admit) {
+    LOGI("connection request from %s (%s) with deviceID = %s\n", name, model, deviceid ? deviceid : "(no DeviceID)");
+    if (restrict_clients && deviceid) {
         *admit = check_client(deviceid);
         if (*admit == false) {
             LOGI("client connections have been restricted to those with listed deviceID,\nuse \"-allow %s\" to allow this client to connect.\n",
@@ -3048,6 +3168,9 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
         }
     } else {
         *admit = true;
+    }
+    if (!deviceid) {
+        return;
     }
     if (check_blocked_client(deviceid)) {
         *admit = false;
@@ -3310,15 +3433,6 @@ extern "C" void audio_reset(void *cls, raop_ntp_t *ntp) {
     }
 }
 
-extern "C" void video_report_size(void *cls, raop_ntp_t *ntp, float *width_source, float *height_source, float *width, float *height) {
-    if (multi_client_max > 0) {
-        return; /* the singleton renderer this reports into doesn't exist in this mode */
-    }
-    if (use_video) {
-        video_renderer_size(width_source, height_source, width, height);
-    }
-}
-
 extern "C" void audio_set_coverart(void *cls, const void *buffer, int buflen) {
     if (multi_client_max > 0) {
         return; /* coverart rendering isn't wired up per-client */
@@ -3327,7 +3441,8 @@ extern "C" void audio_set_coverart(void *cls, const void *buffer, int buflen) {
         write_coverart(coverart_filename.c_str(), buffer, buflen);
         LOGI("coverart size %d written to %s", buflen,  coverart_filename.c_str());
     } else if (buffer && render_coverart) {
-        video_renderer_choose_codec(true, false);  /* video_is_jpeg = true */
+        video_geometry_t geom = {0};
+        video_renderer_choose_codec_and_size(true, false, &geom);  /* video_is_jpeg = true */
         video_renderer_display_jpeg(buffer, &buflen);
         coverart_artist = "_pending_";
     }
@@ -3414,10 +3529,17 @@ extern "C" void register_client(void *cls, const char *device_id, const char *cl
     if (std::find(registered_keys.begin(), registered_keys.end(), pk) == registered_keys.end()) {
         registered_keys.push_back(pk);
     }
+    std::string name = client_name ? client_name : "";
+    // sanitise name: remove any line breaks
+    name.erase(std::remove_if (name.begin(), name.end(), [] (unsigned char c) { return c == '\r' || c == '\n'; }),name.end());
     if (registration_list && strlen(pairing_register.c_str())) {
-        FILE *fp = fopen(pairing_register.c_str(), "a");
+        FILE *fp = fopen600(pairing_register.c_str(), "a");
         if (fp) {
-            fprintf(fp, "%s,%s,%s\n", client_pk, device_id ? device_id : "", client_name ? client_name : "");
+            time_t raw_time = time(NULL);
+            struct tm *tm_info = localtime(&raw_time);
+            char time_str[20];
+            strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+            fprintf(fp, "%s,%s,%s,%s\n", client_pk, time_str, device_id ? device_id : "", name.c_str());
             fclose(fp);
         }
     }
@@ -3450,7 +3572,11 @@ extern "C" bool check_register(void *cls, const char *client_pk) {
         return false;
     }
 }
-/* control  callbacks for video player (unimplemented) */
+
+extern "C" void get_custom_profile(void *cls, const char **custom_profile) {
+    /* fetches a pointer to  std::string custom_profile_string.c_str()  */
+    *custom_profile = (custom_profile_string.empty() ? NULL : custom_profile_string.c_str());
+}
 
 extern "C" void on_video_play(void *cls, const char* location, const float start_position) {
     /* the start position is registered once the renderer for this url exists (below, after video_renderer_init):
@@ -3565,7 +3691,6 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3], 
     raop_cbs.audio_set_volume = audio_set_volume;
     raop_cbs.audio_get_format = audio_get_format;
     raop_cbs.audio_reset = audio_reset;
-    raop_cbs.video_report_size = video_report_size;
     raop_cbs.audio_set_metadata = audio_set_metadata;
     raop_cbs.audio_set_coverart = audio_set_coverart;
     raop_cbs.audio_stop_coverart_rendering = audio_stop_coverart_rendering;
@@ -3581,7 +3706,8 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3], 
     raop_cbs.passwd = passwd;
     raop_cbs.export_dacp = export_dacp;
     raop_cbs.video_reset = video_reset;
-    raop_cbs.video_set_codec = video_set_codec;
+    raop_cbs.video_set_codec_and_size = video_set_codec_and_size;
+    raop_cbs.get_custom_profile = get_custom_profile;
 #ifdef DBUS
     raop_cbs.mirror_video_running = mirror_video_running;
 #endif
@@ -3591,7 +3717,6 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3], 
     raop_cbs.on_video_stop = on_video_stop;
     raop_cbs.on_video_playlist_remove = on_video_playlist_remove;
     raop_cbs.on_video_acquire_playback_info = on_video_acquire_playback_info;
-    raop_cbs.get_custom_profile = get_custom_profile;
 
     if (read_pairing_secret_from_stdin() != 0) {
         return -1;

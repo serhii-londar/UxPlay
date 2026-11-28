@@ -25,7 +25,7 @@
 #include <gst/app/gstappsrc.h>
 #include "audio_renderer.h"
 #include "video_renderer.h" /* VIDEO_RENDERER_MAX_MULTI_CLIENT_SLOTS -- shared slot-count constant */
-#define SECOND_IN_NSECS 1000000000UL
+#define SECOND_IN_NSECS 1000000000ULL
 
 #define NFORMATS 2     /* set to 4 to enable AAC_LD and PCM:  allowed, but  never seen in real-world use */
 
