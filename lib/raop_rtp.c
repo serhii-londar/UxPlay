@@ -101,7 +101,6 @@ struct raop_rtp_s {
     /* Sockets for control and data */
     int csock, dsock;
     /* add-ons for accessing kernel recv timetamps */
-    kernel_timestamp_session_t *rtp_session_csock;
     kernel_timestamp_session_t *rtp_session_dsock;
 
     /* Local control, timing and data ports */
@@ -259,12 +258,6 @@ raop_rtp_init_sockets(raop_rtp_t *raop_rtp, int use_ipv6)
     setsockopt(csock, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));
     setsockopt(dsock, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));
 
-    raop_rtp->rtp_session_csock = kernel_timestamp_session_create(raop_rtp->ntp, csock);
-    if (raop_rtp->rtp_session_csock == NULL) {
-        logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp: Failed to allocate high-precision session context (csock)");
-        goto sockets_cleanup;
-    }
-
     raop_rtp->rtp_session_dsock = kernel_timestamp_session_create(raop_rtp->ntp, dsock);
     if (raop_rtp->rtp_session_dsock == NULL) {
         logger_log(raop_rtp->logger, LOGGER_ERR, "raop_rtp: Failed to allocate high-precision session context (dsock)");
@@ -283,10 +276,7 @@ raop_rtp_init_sockets(raop_rtp_t *raop_rtp, int use_ipv6)
     return 0;
 
     sockets_cleanup:
-    if (raop_rtp->rtp_session_csock != NULL) {
-        kernel_timestamp_session_destroy(raop_rtp->rtp_session_csock);
-        raop_rtp->rtp_session_csock = NULL;
-    } else if (csock != -1) {
+    if (csock != -1) {
         // Fallback to protect if the handle crashed out before session instantiation
         CLOSESOCKET(csock);
     }
@@ -498,19 +488,22 @@ raop_rtp_thread_udp(void *arg)
         if (FD_ISSET(raop_rtp->csock, &rfds)) {
             if (got_remote_control_saddr== false) {
                 saddrlen = sizeof(saddr);
-                packetlen = kernel_timestamp_session_recv(raop_rtp->rtp_session_csock, (char *) packet, sizeof(packet),
-                                                          (void *) &saddr, (int *) &saddrlen,
-                                                          &recv_time_kernel, &recv_time_clock);
+                packetlen = recvfrom(raop_rtp->csock, (char *) packet, sizeof(packet), 0,
+                                      (struct sockaddr *) &saddr, &saddrlen);
                 if (packetlen > 0) {
                     memcpy(&raop_rtp->control_saddr, &saddr, saddrlen);
                     raop_rtp->control_saddr_len = saddrlen;
                     got_remote_control_saddr = true;
                 }
             } else {
-                packetlen = kernel_timestamp_session_recv(raop_rtp->rtp_session_csock, (char *) packet, sizeof(packet),
-                                                          NULL, NULL, &recv_time_kernel, &recv_time_clock);
+                packetlen = recvfrom(raop_rtp->csock, (char *) packet, sizeof(packet), 0, NULL, NULL);
             }
-
+            if (packetlen == -1) {
+                int sock_err = SOCKET_GET_ERROR();
+                logger_log(raop_rtp->logger, LOGGER_ERR,
+                           "raop_rtp error in recvfrom  %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+                continue;
+            }
             int type_c = packet[1] & ~0x80;
             logger_log(raop_rtp->logger, LOGGER_DEBUG, "\nraop_rtp type_c 0x%02x, packetlen = %d", type_c, packetlen);
 
@@ -657,10 +650,14 @@ raop_rtp_thread_udp(void *arg)
                  raop_rtp->initial_sync = true;
             }	    
 
-            /* "no data" packets (packetlen == 12, or 16 with the no_data_marker payload) are NOT
-             * skipped here: raop_buffer_enqueue() records them as filled entries with an empty
-             * payload so they don't leave permanent seqnum holes that stall dequeuing after the
-             * sender pauses/resumes its audio source. */
+
+            /* the first no-data  packet (len 12 or len 16 (12 + 4 byte marker) could be used to provide the initial rtptime and seqnum
+	       formerly given in the RECORD request */	    
+            if (packetlen == 12) {
+                /* this is an empty packet, without the 4-byte "no-data" marker (add the Marker, it appears to be an older protocal AirMyPC variant */
+                memcpy(packet + 12, no_data_marker, 4);
+                packetlen = 16;
+            }
 
             if (raop_rtp->ct == 2 && packetlen == 44)  continue;   /* ignore the ALAC packets with format information only. */
 
@@ -694,6 +691,10 @@ raop_rtp_thread_udp(void *arg)
                         }
                         sm_last_push = sm_now;
                         sm_pushed++;
+                    }
+                    if (payload_size == 4 && memcmp(payload, no_data_marker, 4) == 0) {
+                        free (payload);
+                        continue;
                     }
                     audio_decode_struct audio_data; 
                     audio_data.rtp_time = rtp_timestamp;
@@ -919,7 +920,12 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
         CLOSESOCKET(raop_rtp->csock);
         raop_rtp->csock = -1;
     }
-    if (raop_rtp->dsock != -1) {
+
+    if (raop_rtp->rtp_session_dsock) {
+        kernel_timestamp_session_destroy(raop_rtp->rtp_session_dsock);
+        raop_rtp->rtp_session_dsock = NULL;
+        raop_rtp->dsock = -1;
+    } else if (raop_rtp->dsock != -1) {
         CLOSESOCKET(raop_rtp->dsock);
         raop_rtp->dsock = -1;
     }

@@ -40,6 +40,14 @@ void dnssd_set_peer_to_peer(dnssd_t *dnssd, int enabled) {
 }
 #endif
 
+void
+dnssd_unregister(dnssd_t *dnssd)
+{
+    if (dnssd && dnssd->dnssd_private) {
+        dnssd_private_unregister(dnssd->dnssd_private);
+    }
+}
+
 dnssd_t *
 dnssd_init(const char* name, int name_len, const char* hw_addr, int hw_addr_len, unsigned char pin_pw, int *error)
 {
@@ -169,10 +177,10 @@ void dnssd_set_airplay_features(dnssd_t *dnssd, int bit, int val) {
     if (bit < 0 || bit > 63) return;
     if (val < 0 || val > 1) return;
     if (bit >= 32) {
-        mask = 0x1 << (bit - 32);
+        mask = 0x1U << (bit - 32);
         features = &(dnssd->features2);
     } else {
-        mask = 0x1 << bit;
+        mask = 0x1U << bit;
         features = &(dnssd->features1);
     }
     if (val) {

@@ -34,6 +34,7 @@
 #include "auth_throttle.h"
 #include <time.h>
 
+#include "sdp.h"
 
 /* libplist-2.3.0  API change */
 #ifndef PLIST_230
@@ -147,6 +148,7 @@ struct raop_conn_s {
      * pairing concurrently (multi-client mode) can't overwrite each other's pending PIN.
      * Safe unsynchronized: both handlers only ever run on the single httpd_thread. */
     unsigned short pending_pin;
+    sdp_t *sdp;
 };
 typedef struct raop_conn_s raop_conn_t;
 
@@ -219,6 +221,7 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
     conn->raop_rtp = NULL;
     conn->raop_rtp_mirror = NULL;
     conn->raop_ntp = NULL;
+    conn->sdp = NULL;
     conn->fairplay = fairplay_init(raop->logger);
 
     if (!conn->fairplay) {
@@ -577,6 +580,8 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             }
         } else if (!strcmp(method, "OPTIONS")) {
             handler = &raop_handler_options;
+        //} else if (!strcmp(method, "ANNOUNCE")) {
+        //      handler = &raop_handler_announce;
         } else if (!strcmp(method, "SETUP")) {
             raop->hls_pending = false;
             handler = &raop_handler_setup;
@@ -748,6 +753,9 @@ conn_destroy(void *ptr) {
         free(conn->device_name);
     }
     free(conn->client_model);
+    if (conn->sdp) {
+        sdp_destroy(conn->sdp);
+    }
 
     free(conn);
 }
@@ -1045,7 +1053,7 @@ void raop_remove_connection(raop_t *raop, raop_ntp_t *ntp) {
 
 void raop_remove_hls_connections(raop_t * raop) {
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_HLS);
-    httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_PTTH);
+    httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_EVENT);
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_AIRPLAY);
 }
 
