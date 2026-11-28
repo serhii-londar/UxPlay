@@ -2567,8 +2567,6 @@ static int start_dnssd(std::vector<char> hw_addr, std::string name) {
         LOGE("Could not initialize dnssd library!: error %d", dnssd_error);
         return 1;
     }
-    dnssd_set_peer_to_peer(dnssd, (int) peer_to_peer);
-
 #if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
     /* support for p2p (macOS only) */
     dnssd_set_peer_to_peer(dnssd, (int) peer_to_peer);
