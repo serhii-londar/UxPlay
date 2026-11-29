@@ -46,7 +46,13 @@ endif ( BSD )
 endif()
 
 if( APPLE )
-  set( ENV{PKG_CONFIG_PATH} "/usr/local/lib/pkgconfig" ) # standard location, and Brew
+  # PREPEND to a PKG_CONFIG_PATH the caller already set (e.g. scripts/build_uxplay.sh points it at the pinned
+  # static dependencies): overwriting it made a "pinned" build silently resolve Homebrew's libraries instead.
+  if( DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "" )
+    set( ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:/usr/local/lib/pkgconfig" ) # standard location, and Brew
+  else()
+    set( ENV{PKG_CONFIG_PATH} "/usr/local/lib/pkgconfig" ) # standard location, and Brew
+  endif()
   set( ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:/opt/homebrew/lib/pkgconfig" ) # Brew for M1 macs
   set( ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:$ENV{HOMEBREW_PREFIX}/lib/pkgconfig" ) # Brew using prefix
   set( ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:/opt/local/lib/pkgconfig/" ) # MacPorts
@@ -106,7 +112,8 @@ endif()
 if( APPLE )
    # use static linking
    pkg_search_module(PLIST REQUIRED libplist-2.0)
-   find_library( LIBPLIST libplist-2.0.a REQUIRED )
+   # HINTS, not PATHS: PATHS is searched after the system prefixes, so /opt/homebrew/lib would win over the directory pkg-config found
+   find_library( LIBPLIST libplist-2.0.a HINTS ${PLIST_LIBDIR} REQUIRED )
    message( STATUS "(Static linking) LIBPLIST " ${LIBPLIST} )
    target_link_libraries ( airplay  ${LIBPLIST} )
 elseif( WIN32)
@@ -143,7 +150,7 @@ if( APPLE )
   pkg_check_modules( OPENSSL REQUIRED openssl>=1.1.1)
   message( "OPENSSL_LIBRARY_DIRS " ${OPENSSL_LIBRARY_DIRS} )
   message( "OPENSSL_INCLUDE_DIRS " ${OPENSSL_INCLUDE_DIRS} )
-  find_library( LIBCRYPTO libcrypto.a PATHS ${OPENSSL_LIBRARY_DIRS} REQUIRED )
+  find_library( LIBCRYPTO libcrypto.a HINTS ${OPENSSL_LIBRARY_DIRS} REQUIRED )
   message( "(Static linking) LIBCRYPTO "  ${LIBCRYPTO}  )
   target_link_libraries( airplay ${LIBCRYPTO} )
   target_link_libraries( fairplay_v2 ${LIBCRYPTO} )
