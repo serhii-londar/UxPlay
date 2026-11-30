@@ -703,6 +703,13 @@ raop_handler_authorize(raop_conn_t *conn, http_request_t *request,
         }
         int len = 0;
         const char *password = raop->callbacks.passwd(raop->callbacks.cls, &len);
+        /* len = -2: PIN pairing (-pin) is in use, so there is no RFC2617 password. Upstream's 5968c77 made
+         * passwd() return -2 for that but nothing here handles it yet: every SETUP of a PIN-paired client got a
+         * digest 401, and the retry's Authorization header reached pairing_digest_verify() with a NULL password
+         * (strlen(NULL), SIGSEGV). Treat it as "no password" until upstream handles it. */
+        if (len == -2) {
+            len = 0;
+        }
         // len = -1 means use a random password for this connection; len = 0 means no password
         if (len == -1 && raop->random_pw && raop->auth_fail_count >= MAX_PW_ATTEMPTS) {
             // change random_pw after MAX_PW_ATTEMPTS  failed authentication attempts
@@ -753,7 +760,7 @@ raop_handler_authorize(raop_conn_t *conn, http_request_t *request,
                 }
                 const char *method = http_request_get_method(request);
                 /* While the address is locked out the answer is not even checked. */
-                conn->authenticated = !auth_locked && pairing_digest_verify(method, authorization, password);
+                conn->authenticated = !auth_locked && password && pairing_digest_verify(method, authorization, password);
                 if (!auth_locked) {
                     if (conn->authenticated) {
                         raop_auth_succeeded(conn);
