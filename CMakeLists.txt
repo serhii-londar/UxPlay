@@ -138,10 +138,13 @@ if  ( GST_MACOS )
 endif()
 
 if( APPLE )
+  # -L order is link order: the official GStreamer framework must come BEFORE Homebrew, or on a Mac that has
+  # both, `-lgstreamer-1.0` and friends resolve to Homebrew while the renderers link the framework's copy,
+  # i.e. two GStreamer/GLib copies in one process (ScreenMirror#199).
   link_directories(
-    "/opt/homebrew/lib"
     "/Library/Frameworks/GStreamer.framework/Libraries"
     "/Library/Frameworks/GStreamer.framework/Versions/1.0/lib"
+    "/opt/homebrew/lib"
     "/usr/local/lib"
   )
 endif()
