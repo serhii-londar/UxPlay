@@ -567,6 +567,11 @@ httpd_thread(void *arg)
                         free (body);
                     }
                 }
+                if (http_request_has_event_error(connection->request)) {
+                    logger_log(httpd->logger, LOGGER_ERR, "httpd error: malformed or oversized reverse-HTTP/EVENT frame; closing connection");
+                    httpd_remove_connection(httpd, connection, 0);
+                    continue;
+                }
                 continue;
             }
             /* Parse HTTP request from data read from connection */	    
