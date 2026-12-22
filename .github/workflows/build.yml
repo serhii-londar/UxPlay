@@ -52,6 +52,53 @@ jobs:
           test -x build/uxplay
           ls -la build/uxplay
 
+  asan-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            g++ \
+            make \
+            libssl-dev \
+            libplist-dev \
+            gstreamer1.0-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-x \
+            libgl1-mesa-dev \
+            libdbus-1-dev \
+            pkg-config
+
+      - name: Configure and build with ASAN
+        run: |
+          cmake -B build-asan -DENABLE_ASAN=ON -DNO_X11_DEPS=OFF
+          cmake --build build-asan --parallel
+          test -x build-asan/uxplay
+
+      - name: Build and run C unit tests under ASAN + UBSan
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          trap 'rm -rf "${out}"' EXIT
+          for src in tests/test_*.c; do
+            name="$(basename "${src}" .c)"
+            echo "==> ${name} (ASAN+UBSan)"
+            cc -std=c11 -Wall -Wextra -Werror -UNDEBUG -O0 -g \
+              -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -I renderers -I lib "${src}" -o "${out}/${name}"
+            ASAN_OPTIONS="detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1:check_initialization_order=1" \
+            UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+              "${out}/${name}"
+          done
+
   build-macos:
     runs-on: macos-latest
     steps:
