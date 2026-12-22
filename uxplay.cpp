@@ -3027,11 +3027,12 @@ extern "C" int video_set_codec_and_size(void *cls, raop_ntp_t *ntp, video_codec_
                 active_remote_copy = dacp_it->second.active_remote;
             }
         }
-        /* dacp_id/active_remote/client_ip are plain tokens (no spaces) so they're safe as fixed-width
+        /* dacp_id/active_remote/client_ip/codec are plain tokens (no spaces) so they're safe as fixed-width
          * space-delimited fields; device_name must stay last since it can contain spaces and
-         * the Swift-side parser reads it as "rest of line" (see processStdoutChunk). */
-        printf("CLIENT_CONNECTED slot=%d video_port=%u client_ip=%s dacp_id=%s active_remote=%s device_name=%s\n",
-               slot, port, client_ip_copy.c_str(), dacp_id_copy.c_str(), active_remote_copy.c_str(), device_name_copy.c_str());
+         * the client-side parser reads it as "rest of line". */
+        const char *codec_name = video_is_h265 ? "HEVC" : "H.264";
+        printf("CLIENT_CONNECTED slot=%d video_port=%u client_ip=%s dacp_id=%s active_remote=%s codec=%s device_name=%s\n",
+               slot, port, client_ip_copy.c_str(), dacp_id_copy.c_str(), active_remote_copy.c_str(), codec_name, device_name_copy.c_str());
         fflush(stdout);
         return 0;
     }
