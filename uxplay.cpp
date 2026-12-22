@@ -114,8 +114,8 @@ static bool audio_sync = false;
 static bool video_sync = true;
 static int64_t audio_delay_alac = 0;
 static int64_t audio_delay_aac = 0;
-static bool relaunch_video = false;
-static bool reset_loop = false;
+static std::atomic<bool> relaunch_video{false};
+static std::atomic<bool> reset_loop{false};
 static unsigned int open_connections= 0;
 static std::string videosink = "autovideosink";
 static std::string videosink_options = "";
@@ -130,7 +130,7 @@ static bool new_window_closing_behavior = false;
 #else
 static bool new_window_closing_behavior = true;
 #endif
-static bool close_window;
+static std::atomic<bool> close_window{false};
 static bool full_video_reset = true;
 static std::string video_parser = "h264parse";
 static std::string video_decoder = "decodebin";
@@ -212,11 +212,11 @@ static guint gst_x11_window_id = 0;
 static guint video_eos_watch_id = 0;
 static guint progress_id = 0;
 static guint gst_hls_position_id = 0;
-static bool preserve_connections = false;
+static std::atomic<bool> preserve_connections{false};
 static guint missed_feedback_limit = MISSED_FEEDBACK_LIMIT;
 static guint missed_feedback = 0;
 static guint playbin_version = DEFAULT_PLAYBIN_VERSION;
-static bool reset_httpd = false;
+static std::atomic<bool> reset_httpd{false};
 static bool monitor_progress = false;
 static uint32_t rtptime = 0;
 static uint32_t rtptime_prev = 0;
@@ -689,10 +689,10 @@ static gboolean feedback_callback(gpointer loop) {
             LOGI("   Sometimes the network connection may recover after a longer delay:\n"
                  "   the default limit n = %d seconds, can be changed with the \"-reset n\" option", MISSED_FEEDBACK_LIMIT);
             if (!nofreeze) {
-                close_window = false; /* leave "frozen" window open if reset_video is false */
+                close_window.store(false, std::memory_order_relaxed); /* leave "frozen" window open if reset_video is false */
             }
-            reset_httpd = true;
-            relaunch_video = true;
+            reset_httpd.store(true, std::memory_order_relaxed);
+            relaunch_video.store(true, std::memory_order_relaxed);
             full_video_reset = true;
             g_main_loop_quit((GMainLoop *) loop);
             return TRUE;
@@ -707,7 +707,7 @@ static gboolean feedback_callback(gpointer loop) {
 }
 
 static gboolean reset_callback(gpointer loop) {
-    if (reset_loop) {
+    if (reset_loop.load(std::memory_order_acquire)) {
         g_main_loop_quit((GMainLoop *) loop);
     }
     return TRUE;
@@ -729,7 +729,7 @@ static void cleanup();
 
 #ifdef _WIN32
 static gboolean handle_signal(gpointer data) {
-    relaunch_video = false;
+    relaunch_video.store(false, std::memory_order_release);
     g_main_loop_quit(gmainloop);
     return G_SOURCE_REMOVE;
 }
@@ -757,19 +757,19 @@ static void CtrlHandler(int signum) {
 }
 
 static gboolean sigint_callback(gpointer loop) {
-    relaunch_video = false;
+    relaunch_video.store(false, std::memory_order_release);
     g_main_loop_quit((GMainLoop *) loop);
     return TRUE;
 }
 
 static gboolean sigterm_callback(gpointer loop) {
-    relaunch_video = false;
+    relaunch_video.store(false, std::memory_order_release);
     g_main_loop_quit((GMainLoop *) loop);
     return TRUE;
 }
 
 static gboolean sighup_callback(gpointer loop) {
-    relaunch_video = false;
+    relaunch_video.store(false, std::memory_order_release);
     g_main_loop_quit((GMainLoop *) loop);
     return TRUE;
 }
@@ -847,18 +847,18 @@ static void main_loop()  {
     guint gst_video_bus_watch_id[MAX_VIDEO_RENDERERS] = { 0 };
     guint gst_audio_bus_watch_id[MAX_AUDIO_RENDERERS] = { 0 };
     GMainLoop *loop = g_main_loop_new(NULL,FALSE);
-    relaunch_video = false;
+    relaunch_video.store(false, std::memory_order_relaxed);
     monitor_progress = false;
-    reset_loop = false;
-    reset_httpd = false;
-    preserve_connections = false;
+    reset_loop.store(false, std::memory_order_release);
+    reset_httpd.store(false, std::memory_order_relaxed);
+    preserve_connections.store(false, std::memory_order_relaxed);
     n_video_renderers = 0;
     n_audio_renderers = 0;
     /* multi-client mode never calls video_renderer_init/audio_renderer_init (see main()), so there
      * are no renderer_type[] pipelines here to attach a GstBus watch to -- skip both blocks below. */
     if (use_video && multi_client_max == 0) {
         n_video_renderers = 1;
-        relaunch_video = true;
+        relaunch_video.store(true, std::memory_order_relaxed);
         if (url.empty()) {
             if (h265_support) {
                 n_video_renderers++;
@@ -2940,15 +2940,15 @@ extern "C" void video_reset(void *cls, raop_ntp_t *ntp, reset_type_t type) {
                                 videosink_options.c_str(), fullscreen, video_sync, h265_support,
                                 render_coverart, playbin_version, NULL);
             video_renderer_start();
-            close_window = false;  // we already closed the window
+            close_window.store(false, std::memory_order_relaxed);  // we already closed the window
         }
-        preserve_connections = false; //we already closed all other connections
+        preserve_connections.store(false, std::memory_order_relaxed); //we already closed all other connections
         remote_clock_offset = 0;
-        relaunch_video = true;
+        relaunch_video.store(true, std::memory_order_relaxed);
         break;
     case RESET_TYPE_RTP_TO_HLS_TEARDOWN:
         LOGD("video_reset: type = RTP_to_HLS_Shutdown");
-        preserve_connections = true;
+        preserve_connections.store(true, std::memory_order_relaxed);
     case RESET_TYPE_RTP_SHUTDOWN:
         LOGD("video_reset: type = RTP_Shutdown");
         if (multi_client_max > 0 && ntp) {
@@ -2961,7 +2961,7 @@ extern "C" void video_reset(void *cls, raop_ntp_t *ntp, reset_type_t type) {
             video_renderer_stop();
         }
         remote_clock_offset = 0;
-        relaunch_video = true;
+        relaunch_video.store(true, std::memory_order_relaxed);
         break;
     case RESET_TYPE_HLS_SHUTDOWN:
         LOGD("video_reset: type = HLS_Shutdown");
@@ -2973,9 +2973,9 @@ extern "C" void video_reset(void *cls, raop_ntp_t *ntp, reset_type_t type) {
             raop_destroy_airplay_video(raop, -1);
         }
         raop_remove_hls_connections(raop);
-        preserve_connections = true;
+        preserve_connections.store(true, std::memory_order_relaxed);
         remote_clock_offset = 0;
-        relaunch_video = true;
+        relaunch_video.store(true, std::memory_order_relaxed);
         break;
     case RESET_TYPE_ON_VIDEO_PLAY:
         LOGD("video_reset: type = on_video_play");      
@@ -2984,7 +2984,7 @@ extern "C" void video_reset(void *cls, raop_ntp_t *ntp, reset_type_t type) {
         g_assert(FALSE);
         break;
     }
-    reset_loop = true;
+    reset_loop.store(true, std::memory_order_release);
 }
 
 extern "C" int video_set_codec_and_size(void *cls, raop_ntp_t *ntp, video_codec_t codec, unsigned short width_source,
@@ -3151,11 +3151,11 @@ extern "C" void conn_reset (void *cls, raop_ntp_t *ntp, int reason) {
     }
 
     if (!nofreeze) {
-        close_window = false;    /* leave "frozen" window open */
+        close_window.store(false, std::memory_order_relaxed);    /* leave "frozen" window open */
     }
-    reset_httpd = true;
-    relaunch_video = true;
-    reset_loop = true;
+    reset_httpd.store(true, std::memory_order_relaxed);
+    relaunch_video.store(true, std::memory_order_relaxed);
+    reset_loop.store(true, std::memory_order_release);
 }
 
 extern "C" void report_client_request(void *cls, char *deviceid, char * model, char *name, bool *admit) {
@@ -3584,8 +3584,8 @@ extern "C" void on_video_play(void *cls, const char* location, const float start
     url_start_position = start_position;
     url.erase();
     url.append(location);
-    relaunch_video = true;
-    preserve_connections = true;
+    relaunch_video.store(true, std::memory_order_relaxed);
+    preserve_connections.store(true, std::memory_order_relaxed);
     LOGI("********************on_video_play: location = %s*** start position %f ********************", url.c_str(), start_position);
     /* HLS playback control, not tied to a mirroring client */
     video_reset(cls, NULL, RESET_TYPE_ON_VIDEO_PLAY);
@@ -4304,18 +4304,21 @@ int main (int argc, char *argv[]) {
     }
     reconnect:
     compression_type = 0;
-    close_window = new_window_closing_behavior;
+    close_window.store(new_window_closing_behavior, std::memory_order_relaxed);
     main_loop();
-    if (relaunch_video) {
-        if (reset_httpd) {
+    if (relaunch_video.load(std::memory_order_acquire)) {
+        const bool do_reset_httpd = reset_httpd.load(std::memory_order_acquire);
+        const bool do_preserve = preserve_connections.load(std::memory_order_acquire);
+        const bool do_close = close_window.load(std::memory_order_acquire);
+        if (do_reset_httpd) {
             raop_stop_httpd(raop);
         }
         if (use_audio) {
             audio_renderer_stop();
         }
-        if (use_video && (close_window || preserve_connections || full_video_reset)) {
+        if (use_video && (do_close || do_preserve || full_video_reset)) {
             video_renderer_destroy();
-            if (!preserve_connections) {
+            if (!do_preserve) {
                 url.erase();
                 raop_remove_known_connections(raop);
             }
@@ -4331,7 +4334,7 @@ int main (int argc, char *argv[]) {
             full_video_reset = false;
             video_renderer_start();
         }
-        if (reset_httpd) {
+        if (do_reset_httpd) {
             unsigned short port = raop_get_port(raop);
             raop_start_httpd(raop, &port);
             raop_set_port(raop, port);
